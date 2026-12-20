@@ -36,6 +36,7 @@ DEFAULT_MODEL_ID = "openrouter/free"
 FALLBACK_MODELS = (
     "openrouter/free",
     "google/gemma-4-26b-a4b-it:free",
+    "google/gemma-4-31b-it:free",
     "nvidia/nemotron-3.5-lightning:free",
 )
 RETRYABLE_STATUS_CODES = {404, 408, 429, 500, 502, 503, 504}
@@ -107,12 +108,27 @@ def _extract_delta_text(chunk):
                 parts.append(part["text"])
         return "".join(parts)
 
-    # Handle non-streaming fallback shape (message.content).
+    # Handle non-streaming fallback shape (message.content) or legacy text field.
     message = choice.get("message") or {}
     msg_content = message.get("content")
     if isinstance(msg_content, str) and msg_content:
         return msg_content
+    if isinstance(choice.get("text"), str) and choice["text"]:
+        return choice["text"]
     return ""
+
+
+def _has_reasoning_tokens(chunk):
+    choices = chunk.get("choices") or []
+    if not choices:
+        return False
+    choice = choices[0]
+    delta = choice.get("delta") or {}
+    message = choice.get("message") or {}
+    for container in (delta, message):
+        if container.get("reasoning") or container.get("reasoning_content"):
+            return True
+    return False
 
 
 @app.get("/")
@@ -168,7 +184,7 @@ def chat():
         max_tokens = int(data.get("max_tokens", 512))
     except (TypeError, ValueError):
         max_tokens = 512
-    max_tokens = max(64, min(max_tokens, 1024))
+    max_tokens = max(64, min(max_tokens, 2048))
 
     try:
         temperature = float(data.get("temperature", 0.5))
@@ -184,32 +200,56 @@ def chat():
     }
 
     candidates = _get_candidate_models()
-    deadline = time.monotonic() + 35.0
-    last_error = "No free AI model responded. Please try again in a moment."
+    deadline = time.monotonic() + 45.0
+    attempt_errors = []
 
-    for idx, model_id in enumerate(candidates):
-        if idx > 0 and time.monotonic() >= deadline:
-            break
-
+    def try_request(model_id, disable_reasoning):
         payload = {
             "model": model_id,
             "messages": messages,
-            "max_tokens": max_tokens,
+            "max_tokens": max_tokens if disable_reasoning else max(max_tokens, 1024),
             "temperature": temperature,
-            "stream": True
+            "stream": True,
         }
+        if disable_reasoning:
+            # Prevents reasoning models from spending all tokens on hidden thoughts.
+            payload["reasoning"] = {"enabled": False}
+        return requests.post(
+            OPENROUTER_URL,
+            headers=headers,
+            json=payload,
+            stream=True,
+            timeout=(6, 18),
+        )
 
+    for idx, model_id in enumerate(candidates):
+        if idx > 0 and time.monotonic() >= deadline:
+            attempt_errors.append(f"{model_id}: skipped (timeout budget reached)")
+            break
+
+        disable_reasoning = True
         try:
-            upstream = requests.post(
-                OPENROUTER_URL,
-                headers=headers,
-                json=payload,
-                stream=True,
-                timeout=(8, 25)
-            )
+            upstream = try_request(model_id, disable_reasoning=True)
         except requests.RequestException as exc:
-            last_error = f"Could not connect to OpenRouter ({exc.__class__.__name__})."
+            attempt_errors.append(f"{model_id}: {exc.__class__.__name__}")
             continue
+
+        # If a model rejects the 'reasoning' field with HTTP 400, retry once without it.
+        if upstream.status_code == 400 and disable_reasoning:
+            try:
+                err_body = upstream.text[:400].lower()
+            finally:
+                upstream.close()
+            if "reasoning" in err_body or "unknown" in err_body or "unsupported" in err_body or "invalid" in err_body:
+                disable_reasoning = False
+                try:
+                    upstream = try_request(model_id, disable_reasoning=False)
+                except requests.RequestException as exc:
+                    attempt_errors.append(f"{model_id}: {exc.__class__.__name__}")
+                    continue
+            else:
+                attempt_errors.append(f"{model_id}: HTTP 400 ({err_body[:160]})")
+                continue
 
         if upstream.status_code != 200:
             status_code = upstream.status_code
@@ -217,31 +257,33 @@ def chat():
                 try:
                     error_message = _extract_error_message(upstream.json())
                 except ValueError:
-                    error_message = upstream.text[:700]
+                    error_message = upstream.text[:300]
             finally:
                 upstream.close()
 
-            last_error = f"OpenRouter returned HTTP {status_code}: {error_message}"
+            attempt_errors.append(f"{model_id}: HTTP {status_code} ({error_message})")
             if status_code in RETRYABLE_STATUS_CODES:
                 continue
-            return jsonify({"error": last_error}), 502
+            return jsonify({"error": f"OpenRouter returned HTTP {status_code}: {error_message}"}), 502
 
         content_type = (upstream.headers.get("Content-Type") or "").lower()
         if "application/json" in content_type and "text/event-stream" not in content_type:
             try:
                 body = upstream.json()
             except ValueError:
-                body = {"error": upstream.text[:700]}
+                body = {"error": upstream.text[:400]}
             finally:
                 upstream.close()
 
             if body.get("error"):
-                last_error = f"OpenRouter error ({model_id}): {_extract_error_message(body)}"
+                attempt_errors.append(f"{model_id}: {_extract_error_message(body)}")
                 continue
 
             text = _extract_delta_text(body)
             if not text:
-                last_error = f"Model '{model_id}' returned an empty response."
+                reason = ((body.get("choices") or [{}])[0].get("finish_reason")) or "unknown"
+                note = " (reasoning tokens only)" if _has_reasoning_tokens(body) else ""
+                attempt_errors.append(f"{model_id}: empty response (finish_reason={reason}{note})")
                 continue
 
             return Response(
@@ -255,7 +297,11 @@ def chat():
             )
 
         line_iter = upstream.iter_lines()
-        resolved_model = [model_id]
+        stream_state = {
+            "model": model_id,
+            "finish_reason": None,
+            "saw_reasoning": False,
+        }
 
         def read_next_chunk():
             """Yield ('text', str) or ('error', str) from OpenRouter SSE lines."""
@@ -274,11 +320,17 @@ def chat():
                     continue
 
                 if isinstance(chunk.get("model"), str) and chunk["model"].strip():
-                    resolved_model[0] = chunk["model"].strip()
+                    stream_state["model"] = chunk["model"].strip()
 
                 if chunk.get("error"):
                     yield ("error", _extract_error_message(chunk))
                     return
+
+                choices = chunk.get("choices") or []
+                if choices and choices[0].get("finish_reason"):
+                    stream_state["finish_reason"] = choices[0]["finish_reason"]
+                if _has_reasoning_tokens(chunk):
+                    stream_state["saw_reasoning"] = True
 
                 text = _extract_delta_text(chunk)
                 if text:
@@ -290,16 +342,18 @@ def chat():
             first_chunk = next(chunk_gen)
         except StopIteration:
             upstream.close()
-            last_error = f"Model '{model_id}' returned an empty response."
+            reason = stream_state["finish_reason"] or "none"
+            note = " (spent tokens on reasoning)" if stream_state["saw_reasoning"] else ""
+            attempt_errors.append(f"{model_id}: empty response (finish_reason={reason}{note})")
             continue
         except requests.RequestException as exc:
             upstream.close()
-            last_error = f"Stream interrupted while reading from {model_id} ({exc.__class__.__name__})."
+            attempt_errors.append(f"{model_id}: stream error ({exc.__class__.__name__})")
             continue
 
         if first_chunk[0] == "error":
             upstream.close()
-            last_error = f"OpenRouter error ({model_id}): {first_chunk[1]}"
+            attempt_errors.append(f"{model_id}: {first_chunk[1]}")
             continue
 
         def stream_reply(first_text=first_chunk[1], gen=chunk_gen, resp=upstream):
@@ -319,12 +373,13 @@ def chat():
             headers={
                 "Cache-Control": "no-cache, no-transform",
                 "X-Accel-Buffering": "no",
-                "X-Model-Used": resolved_model[0],
+                "X-Model-Used": stream_state["model"],
             }
         )
 
+    details = " | ".join(attempt_errors) if attempt_errors else "No response received."
     return jsonify({
-        "error": f"{last_error} (All free fallback models were temporarily busy. Please try again in a minute.)"
+        "error": f"All free models failed. Details: {details}"
     }), 502
 
 
