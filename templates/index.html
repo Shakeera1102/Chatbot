@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Chatbot</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --user-bg: #2563eb;
+      --bot-bg: #1e293b;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --error-border: #ef4444;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      height: 100dvh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    header {
+      background-color: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    header h1 {
+      font-size: 1.15rem;
+      font-weight: 600;
+    }
+
+    header .model-badge {
+      font-size: 0.8rem;
+      color: var(--muted);
+      background: var(--bg);
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      display: inline-block;
+      margin-top: 4px;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      font-size: 0.82rem;
+      color: var(--muted);
+      flex-wrap: wrap;
+    }
+
+    .controls label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .controls input[type="range"] {
+      width: 90px;
+      accent-color: var(--accent);
+    }
+
+    .btn-clear {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.8rem;
+    }
+
+    .btn-clear:hover {
+      color: var(--text);
+      border-color: var(--muted);
+    }
+
+    #chat-container {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      max-width: 860px;
+      width: 100%;
+      margin: 0 auto;
+    }
+
+    .message {
+      max-width: 80%;
+      padding: 12px 16px;
+      border-radius: 12px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+      font-size: 0.95rem;
+    }
+
+    .message.user {
+      align-self: flex-end;
+      background-color: var(--user-bg);
+      color: #fff;
+      border-bottom-right-radius: 4px;
+    }
+
+    .message.assistant {
+      align-self: flex-start;
+      background-color: var(--bot-bg);
+      border: 1px solid var(--border);
+      border-bottom-left-radius: 4px;
+    }
+
+    .message.assistant.thinking {
+      color: var(--muted);
+      font-style: italic;
+    }
+
+    .message.assistant.error {
+      border-color: var(--error-border);
+      color: #fecaca;
+    }
+
+    .examples {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      justify-content: center;
+      margin: auto;
+      max-width: 700px;
+    }
+
+    .example-btn {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 10px 14px;
+      border-radius: 10px;
+      cursor: pointer;
+      font-size: 0.88rem;
+      transition: border-color 0.15s;
+    }
+
+    .example-btn:hover:not(:disabled) {
+      border-color: var(--accent);
+    }
+
+    .example-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    footer {
+      background-color: var(--panel);
+      border-top: 1px solid var(--border);
+      padding: 14px 20px;
+    }
+
+    #chat-form {
+      max-width: 860px;
+      margin: 0 auto;
+      display: flex;
+      gap: 10px;
+    }
+
+    #message-input {
+      flex: 1;
+      background-color: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-size: 0.95rem;
+      outline: none;
+    }
+
+    #message-input:focus {
+      border-color: var(--accent);
+    }
+
+    #send-btn {
+      background-color: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 0 20px;
+      font-size: 0.95rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    #send-btn:hover:not(:disabled) {
+      background-color: var(--accent-hover);
+    }
+
+    #send-btn:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>AI Chatbot</h1>
+      <span class="model-badge">{{ model_id }}</span>
+    </div>
+    <div class="controls">
+      <label for="max-tokens">
+        Max Tokens: <span id="max-tokens-val">512</span>
+        <input type="range" id="max-tokens" min="64" max="1024" step="64" value="512" />
+      </label>
+      <label for="temperature">
+        Temperature: <span id="temp-val">0.5</span>
+        <input type="range" id="temperature" min="0.0" max="1.5" step="0.1" value="0.5" />
+      </label>
+      <button class="btn-clear" id="clear-btn" type="button">Clear Chat</button>
+    </div>
+  </header>
+
+  <main id="chat-container" aria-live="polite" aria-label="Chat messages">
+    <div class="examples" id="examples">
+      <button class="example-btn" type="button">Explain how neural networks work in simple terms.</button>
+      <button class="example-btn" type="button">Write a Python function to check if a string is a palindrome.</button>
+      <button class="example-btn" type="button">Give me 3 creative ideas for a weekend coding project.</button>
+    </div>
+  </main>
+
+  <footer>
+    <form id="chat-form" autocomplete="off">
+      <input
+        type="text"
+        id="message-input"
+        placeholder="Type your message..."
+        aria-label="Message"
+        autocomplete="off"
+        required
+      />
+      <button id="send-btn" type="submit">Send</button>
+    </form>
+  </footer>
+
+  <script>
+    const chatContainer = document.getElementById("chat-container");
+    const examplesEl = document.getElementById("examples");
+    const exampleBtns = document.querySelectorAll(".example-btn");
+    const chatForm = document.getElementById("chat-form");
+    const messageInput = document.getElementById("message-input");
+    const sendBtn = document.getElementById("send-btn");
+    const clearBtn = document.getElementById("clear-btn");
+    const maxTokensInput = document.getElementById("max-tokens");
+    const maxTokensVal = document.getElementById("max-tokens-val");
+    const tempInput = document.getElementById("temperature");
+    const tempVal = document.getElementById("temp-val");
+
+    let history = [];
+    let isSending = false;
+
+    function setSendingState(sending) {
+      isSending = sending;
+      sendBtn.disabled = sending;
+      exampleBtns.forEach((btn) => {
+        btn.disabled = sending;
+      });
+    }
+
+    maxTokensInput.addEventListener("input", () => {
+      maxTokensVal.textContent = maxTokensInput.value;
+    });
+
+    tempInput.addEventListener("input", () => {
+      tempVal.textContent = tempInput.value;
+    });
+
+    exampleBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (isSending) return;
+        messageInput.value = btn.textContent;
+        if (typeof chatForm.requestSubmit === "function") {
+          chatForm.requestSubmit();
+        } else {
+          chatForm.dispatchEvent(new Event("submit", { cancelable: true }));
+        }
+      });
+    });
+
+    clearBtn.addEventListener("click", () => {
+      if (isSending) return;
+      history = [];
+      chatContainer.innerHTML = "";
+      chatContainer.appendChild(examplesEl);
+      messageInput.focus();
+    });
+
+    function addMessage(role, text, extraClass = "") {
+      if (examplesEl.parentNode === chatContainer) {
+        chatContainer.removeChild(examplesEl);
+      }
+      const div = document.createElement("div");
+      div.className = extraClass ? `message ${role} ${extraClass}` : `message ${role}`;
+      div.textContent = text;
+      chatContainer.appendChild(div);
+      chatContainer.scrollTop = chatContainer.scrollHeight;
+      return div;
+    }
+
+    chatForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (isSending) return;
+      const message = messageInput.value.trim();
+      if (!message) return;
+
+      messageInput.value = "";
+      setSendingState(true);
+
+      addMessage("user", message);
+      const botDiv = addMessage("assistant", "Thinking...", "thinking");
+
+      let botReply = "";
+      try {
+        const res = await fetch("/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message,
+            history,
+            max_tokens: parseInt(maxTokensInput.value, 10),
+            temperature: parseFloat(tempInput.value),
+          }),
+        });
+
+        if (!res.ok) {
+          let detail = `Server error (${res.status})`;
+          try {
+            const errorData = await res.json();
+            if (errorData.error) detail = errorData.error;
+          } catch (_) {
+            const text = await res.text().catch(() => "");
+            if (text) detail = text.slice(0, 300);
+          }
+          throw new Error(detail);
+        }
+
+        if (!res.body) {
+          botReply = await res.text();
+          botDiv.classList.remove("thinking");
+          botDiv.textContent = botReply;
+        } else {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            const chunk = decoder.decode(value, { stream: true });
+            if (chunk) {
+              if (!botReply) botDiv.classList.remove("thinking");
+              botReply += chunk;
+              botDiv.textContent = botReply;
+              chatContainer.scrollTop = chatContainer.scrollHeight;
+            }
+          }
+
+          const tail = decoder.decode();
+          if (tail) {
+            if (!botReply) botDiv.classList.remove("thinking");
+            botReply += tail;
+            botDiv.textContent = botReply;
+          }
+        }
+
+        if (!botReply.trim()) {
+          throw new Error("The AI model returned an empty response. Please try again.");
+        }
+
+        history.push({ role: "user", content: message });
+        history.push({ role: "assistant", content: botReply });
+        // Keep only the latest four exchanges in the browser.
+        history = history.slice(-8);
+      } catch (err) {
+        botDiv.classList.remove("thinking");
+        botDiv.classList.add("error");
+        botDiv.textContent = `Error: ${err.message}`;
+      } finally {
+        setSendingState(false);
+        messageInput.focus();
+      }
+    });
+  </script>
+</body>
+</html>
