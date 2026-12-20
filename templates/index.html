@@ -225,7 +225,7 @@
   <header>
     <div>
       <h1>AI Chatbot</h1>
-      <span class="model-badge">{{ model_id }}</span>
+      <span class="model-badge" id="model-badge">{{ model_id }}</span>
     </div>
     <div class="controls">
       <label for="max-tokens">
@@ -274,6 +274,7 @@
     const maxTokensVal = document.getElementById("max-tokens-val");
     const tempInput = document.getElementById("temperature");
     const tempVal = document.getElementById("temp-val");
+    const modelBadge = document.getElementById("model-badge");
 
     let history = [];
     let isSending = false;
@@ -361,6 +362,11 @@
             if (text) detail = text.slice(0, 300);
           }
           throw new Error(detail);
+        }
+
+        const usedModel = res.headers.get("X-Model-Used");
+        if (usedModel && modelBadge) {
+          modelBadge.textContent = usedModel;
         }
 
         if (!res.body) {

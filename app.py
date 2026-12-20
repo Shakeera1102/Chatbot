@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from pathlib import Path
 import requests
 from flask import Flask, render_template, request, Response, jsonify, stream_with_context
@@ -30,8 +31,14 @@ _load_local_env()
 
 app = Flask(__name__)
 
-# OpenRouter-hosted model. The model runs on OpenRouter's servers, not on Vercel.
-DEFAULT_MODEL_ID = "liquid/lfm-3-1.7b:free"
+# OpenRouter-hosted free models. The models run on OpenRouter's servers, not on Vercel.
+DEFAULT_MODEL_ID = "openrouter/free"
+FALLBACK_MODELS = (
+    "openrouter/free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-lightning:free",
+)
+RETRYABLE_STATUS_CODES = {404, 408, 429, 500, 502, 503, 504}
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 SYSTEM_PROMPT = (
     "You are a helpful, friendly, accurate, and concise AI assistant. "
@@ -41,6 +48,15 @@ SYSTEM_PROMPT = (
 
 def _get_model_id():
     return (os.environ.get("OPENROUTER_MODEL") or DEFAULT_MODEL_ID).strip() or DEFAULT_MODEL_ID
+
+
+def _get_candidate_models():
+    primary = _get_model_id()
+    models = []
+    for candidate in (primary, *FALLBACK_MODELS):
+        if candidate and candidate not in models:
+            models.append(candidate)
+    return models
 
 
 def _get_api_key():
@@ -160,14 +176,6 @@ def chat():
         temperature = 0.5
     temperature = max(0.0, min(temperature, 1.5))
 
-    model_id = _get_model_id()
-    payload = {
-        "model": model_id,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-        "stream": True
-    }
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -175,126 +183,149 @@ def chat():
         "X-Title": "AI Chatbot"
     }
 
-    try:
-        upstream = requests.post(
-            OPENROUTER_URL,
-            headers=headers,
-            json=payload,
-            stream=True,
-            timeout=(15, 55)
-        )
-    except requests.RequestException as exc:
-        return jsonify({
-            "error": f"Could not connect to OpenRouter ({exc.__class__.__name__}). Please check your internet connection and try again."
-        }), 502
+    candidates = _get_candidate_models()
+    deadline = time.monotonic() + 35.0
+    last_error = "No free AI model responded. Please try again in a moment."
 
-    if upstream.status_code != 200:
-        try:
-            try:
-                error_message = _extract_error_message(upstream.json())
-            except ValueError:
-                error_message = upstream.text[:700]
-        finally:
-            upstream.close()
-        return jsonify({
-            "error": f"OpenRouter returned HTTP {upstream.status_code}: {error_message}"
-        }), 502
+    for idx, model_id in enumerate(candidates):
+        if idx > 0 and time.monotonic() >= deadline:
+            break
 
-    content_type = (upstream.headers.get("Content-Type") or "").lower()
-    if "application/json" in content_type and "text/event-stream" not in content_type:
-        try:
-            body = upstream.json()
-        except ValueError:
-            body = {"error": upstream.text[:700]}
-        finally:
-            upstream.close()
-
-        if body.get("error"):
-            return jsonify({
-                "error": f"OpenRouter error: {_extract_error_message(body)}"
-            }), 502
-
-        text = _extract_delta_text(body)
-        if not text:
-            return jsonify({
-                "error": f"Model '{model_id}' returned an empty response. Try again or switch OPENROUTER_MODEL (e.g. openrouter/free)."
-            }), 502
-        return Response(
-            text,
-            mimetype="text/plain; charset=utf-8",
-            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"}
-        )
-
-    line_iter = upstream.iter_lines()
-
-    def read_next_chunk():
-        """Yield ('text', str) or ('error', str) from OpenRouter SSE lines."""
-        for raw_line in line_iter:
-            if not raw_line:
-                continue
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            chunk_text = line[5:].strip()
-            if chunk_text == "[DONE]":
-                return
-            try:
-                chunk = json.loads(chunk_text)
-            except json.JSONDecodeError:
-                continue
-
-            if chunk.get("error"):
-                yield ("error", _extract_error_message(chunk))
-                return
-
-            text = _extract_delta_text(chunk)
-            if text:
-                yield ("text", text)
-
-    # Peek for the first chunk so immediate mid-stream errors return a real HTTP 502.
-    chunk_gen = read_next_chunk()
-    first_chunk = None
-    try:
-        first_chunk = next(chunk_gen)
-    except StopIteration:
-        upstream.close()
-        return jsonify({
-            "error": (
-                f"Model '{model_id}' returned an empty response. "
-                "Try again, increase Max Tokens, or set OPENROUTER_MODEL=openrouter/free."
-            )
-        }), 502
-    except requests.RequestException as exc:
-        upstream.close()
-        return jsonify({
-            "error": f"Stream interrupted while reading from OpenRouter ({exc.__class__.__name__})."
-        }), 502
-
-    if first_chunk[0] == "error":
-        upstream.close()
-        return jsonify({
-            "error": f"OpenRouter error: {first_chunk[1]}"
-        }), 502
-
-    def stream_reply():
-        try:
-            yield first_chunk[1]
-            for kind, value in chunk_gen:
-                if kind == "error":
-                    yield f"\n\n[Error: {value}]"
-                    break
-                yield value
-        finally:
-            upstream.close()
-
-    return Response(
-        stream_with_context(stream_reply()),
-        mimetype="text/plain; charset=utf-8",
-        headers={
-            "Cache-Control": "no-cache, no-transform",
-            "X-Accel-Buffering": "no"
+        payload = {
+            "model": model_id,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": True
         }
-    )
+
+        try:
+            upstream = requests.post(
+                OPENROUTER_URL,
+                headers=headers,
+                json=payload,
+                stream=True,
+                timeout=(8, 25)
+            )
+        except requests.RequestException as exc:
+            last_error = f"Could not connect to OpenRouter ({exc.__class__.__name__})."
+            continue
+
+        if upstream.status_code != 200:
+            status_code = upstream.status_code
+            try:
+                try:
+                    error_message = _extract_error_message(upstream.json())
+                except ValueError:
+                    error_message = upstream.text[:700]
+            finally:
+                upstream.close()
+
+            last_error = f"OpenRouter returned HTTP {status_code}: {error_message}"
+            if status_code in RETRYABLE_STATUS_CODES:
+                continue
+            return jsonify({"error": last_error}), 502
+
+        content_type = (upstream.headers.get("Content-Type") or "").lower()
+        if "application/json" in content_type and "text/event-stream" not in content_type:
+            try:
+                body = upstream.json()
+            except ValueError:
+                body = {"error": upstream.text[:700]}
+            finally:
+                upstream.close()
+
+            if body.get("error"):
+                last_error = f"OpenRouter error ({model_id}): {_extract_error_message(body)}"
+                continue
+
+            text = _extract_delta_text(body)
+            if not text:
+                last_error = f"Model '{model_id}' returned an empty response."
+                continue
+
+            return Response(
+                text,
+                mimetype="text/plain; charset=utf-8",
+                headers={
+                    "Cache-Control": "no-cache, no-transform",
+                    "X-Accel-Buffering": "no",
+                    "X-Model-Used": body.get("model") or model_id,
+                }
+            )
+
+        line_iter = upstream.iter_lines()
+        resolved_model = [model_id]
+
+        def read_next_chunk():
+            """Yield ('text', str) or ('error', str) from OpenRouter SSE lines."""
+            for raw_line in line_iter:
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                chunk_text = line[5:].strip()
+                if chunk_text == "[DONE]":
+                    return
+                try:
+                    chunk = json.loads(chunk_text)
+                except json.JSONDecodeError:
+                    continue
+
+                if isinstance(chunk.get("model"), str) and chunk["model"].strip():
+                    resolved_model[0] = chunk["model"].strip()
+
+                if chunk.get("error"):
+                    yield ("error", _extract_error_message(chunk))
+                    return
+
+                text = _extract_delta_text(chunk)
+                if text:
+                    yield ("text", text)
+
+        # Peek for the first chunk so immediate errors/empty streams fall back cleanly.
+        chunk_gen = read_next_chunk()
+        try:
+            first_chunk = next(chunk_gen)
+        except StopIteration:
+            upstream.close()
+            last_error = f"Model '{model_id}' returned an empty response."
+            continue
+        except requests.RequestException as exc:
+            upstream.close()
+            last_error = f"Stream interrupted while reading from {model_id} ({exc.__class__.__name__})."
+            continue
+
+        if first_chunk[0] == "error":
+            upstream.close()
+            last_error = f"OpenRouter error ({model_id}): {first_chunk[1]}"
+            continue
+
+        def stream_reply(first_text=first_chunk[1], gen=chunk_gen, resp=upstream):
+            try:
+                yield first_text
+                for kind, value in gen:
+                    if kind == "error":
+                        yield f"\n\n[Error: {value}]"
+                        break
+                    yield value
+            finally:
+                resp.close()
+
+        return Response(
+            stream_with_context(stream_reply()),
+            mimetype="text/plain; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "X-Model-Used": resolved_model[0],
+            }
+        )
+
+    return jsonify({
+        "error": f"{last_error} (All free fallback models were temporarily busy. Please try again in a minute.)"
+    }), 502
 
 
 if __name__ == "__main__":
